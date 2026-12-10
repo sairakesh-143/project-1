@@ -23,12 +23,19 @@ from pydantic import BaseModel, Field
 
 
 ROOT = Path(__file__).parent
-DEFAULT_DATABASE = Path("/tmp/medistock_live.db") if os.environ.get("VERCEL") else ROOT / "medistock_live.db"
-DATABASE = Path(os.environ.get("MEDISTOCK_DATABASE_PATH", DEFAULT_DATABASE))
+
+
+def _default_database_path() -> Path:
+    if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        return Path("/tmp/medistock_live.db")
+    return ROOT / "medistock_live.db"
+
+
+DATABASE = Path(os.environ.get("MEDISTOCK_DATABASE_PATH") or _default_database_path())
 ALLOWED_ORIGINS = [value.strip() for value in os.environ.get("MEDISTOCK_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if value.strip()]
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "solo-level-561a4")
 bearer_scheme = HTTPBearer(auto_error=False)
-app = FastAPI(title="MediStock AI", version="0.2.0", description="Live, local medicine supply decision support")
+app = FastAPI(title="MediStock AI", version="0.2.0", description="Live, local medicine supply decision support", redirect_slashes=False)
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 _INITIALIZED_DATABASES: set[Path] = set()
 
