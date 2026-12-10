@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import math
 import os
 import sqlite3
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import firebase_admin
-from firebase_admin import auth as firebase_auth
+from firebase_admin import auth as firebase_auth, credentials
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -22,28 +23,38 @@ from pydantic import BaseModel, Field
 
 
 ROOT = Path(__file__).parent
-DATABASE = Path(os.environ.get("MEDISTOCK_DATABASE_PATH", ROOT / "medistock_live.db"))
+DEFAULT_DATABASE = Path("/tmp/medistock_live.db") if os.environ.get("VERCEL") else ROOT / "medistock_live.db"
+DATABASE = Path(os.environ.get("MEDISTOCK_DATABASE_PATH", DEFAULT_DATABASE))
 ALLOWED_ORIGINS = [value.strip() for value in os.environ.get("MEDISTOCK_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if value.strip()]
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "solo-level-561a4")
 bearer_scheme = HTTPBearer(auto_error=False)
 app = FastAPI(title="MediStock AI", version="0.2.0", description="Live, local medicine supply decision support")
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=["*"], allow_headers=["*"])
+_INITIALIZED_DATABASES: set[Path] = set()
 
 
-def verify_firebase_token(credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)) -> dict[str, Any]:
-    if credentials is None:
+def _firebase_app() -> firebase_admin.App:
+    try:
+        return firebase_admin.get_app()
+    except ValueError:
+        service_account_raw = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON") or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS_JSON")
+        if service_account_raw:
+            cert = credentials.Certificate(json.loads(service_account_raw))
+            return firebase_admin.initialize_app(cert, options={"projectId": FIREBASE_PROJECT_ID})
+        return firebase_admin.initialize_app(options={"projectId": FIREBASE_PROJECT_ID})
+
+
+def verify_firebase_token(credentials_header: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)) -> dict[str, Any]:
+    if credentials_header is None:
         raise HTTPException(status_code=401, detail="Sign in is required.", headers={"WWW-Authenticate": "Bearer"})
     if not FIREBASE_PROJECT_ID:
         raise HTTPException(status_code=503, detail="Set FIREBASE_PROJECT_ID and configure Firebase Admin credentials for the API.")
     try:
-        try:
-            firebase_app = firebase_admin.get_app()
-        except ValueError:
-            firebase_app = firebase_admin.initialize_app(options={"projectId": FIREBASE_PROJECT_ID})
-    except (DefaultCredentialsError, ValueError) as error:
+        firebase_app = _firebase_app()
+    except (DefaultCredentialsError, ValueError, json.JSONDecodeError) as error:
         raise HTTPException(status_code=503, detail="Firebase Admin credentials are not configured for this API.") from error
     try:
-        return firebase_auth.verify_id_token(credentials.credentials, app=firebase_app, check_revoked=True)
+        return firebase_auth.verify_id_token(credentials_header.credentials, app=firebase_app, check_revoked=True)
     except (firebase_auth.InvalidIdTokenError, firebase_auth.ExpiredIdTokenError, firebase_auth.RevokedIdTokenError) as error:
         raise HTTPException(status_code=401, detail="Your session is invalid or expired. Sign in again.", headers={"WWW-Authenticate": "Bearer"}) from error
 
@@ -118,6 +129,12 @@ def initialize_database() -> None:
             CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
             INSERT OR IGNORE INTO app_state(key, value) VALUES ('revision', 0);
         """)
+    _INITIALIZED_DATABASES.add(DATABASE)
+
+
+def ensure_database_initialized() -> None:
+    if DATABASE not in _INITIALIZED_DATABASES:
+        initialize_database()
 
 
 def bump_revision(connection: sqlite3.Connection) -> None:
@@ -125,6 +142,7 @@ def bump_revision(connection: sqlite3.Connection) -> None:
 
 
 def read_revision() -> int:
+    ensure_database_initialized()
     with database() as connection:
         row = connection.execute("SELECT value FROM app_state WHERE key = 'revision'").fetchone()
         return int(row["value"]) if row else 0
@@ -288,6 +306,7 @@ def save_inventory_record(connection: sqlite3.Connection, request: InventoryCrea
 
 
 def get_snapshot() -> dict[str, Any]:
+    ensure_database_initialized()
     today = date.today()
     with database() as connection:
         facilities = [dict(id=row["id"], name=row["name"], type=row["facility_type"], region=row["region"], coldChainStorage=bool(row["cold_chain_storage"])) for row in connection.execute("SELECT * FROM facilities ORDER BY name")]
@@ -358,6 +377,12 @@ def get_snapshot() -> dict[str, Any]:
             alerts.append({"id": f"RISK-{item['id']}", "type": "Stockout risk", "severity": forecast["risk"], "facility": item["facility"], "medicine": item["medicine"], "message": f"About {forecast['daysRemaining']} days of usable stock at recent demand.", "createdAt": "Now"})
 
     return {"facilities": facilities, "medicines": medicines, "inventory": inventory, "history": history, "alerts": alerts, "generatedAt": datetime.now(timezone.utc).isoformat(), "dataLabel": "Live database", "revision": int(revision_row["value"]) if revision_row else 0}
+
+
+@app.middleware("http")
+async def initialize_on_request(request: Request, call_next: Any) -> Any:
+    ensure_database_initialized()
+    return await call_next(request)
 
 
 @app.on_event("startup")
