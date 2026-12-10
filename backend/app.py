@@ -18,7 +18,9 @@ from firebase_admin import auth as firebase_auth, credentials
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from google.auth.exceptions import DefaultCredentialsError
+from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError, TimeoutError as GoogleTimeoutError, TransportError
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
 from pydantic import BaseModel, Field
 
 
@@ -38,6 +40,15 @@ bearer_scheme = HTTPBearer(auto_error=False)
 app = FastAPI(title="MediStock AI", version="0.2.0", description="Live, local medicine supply decision support", redirect_slashes=False)
 app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 _INITIALIZED_DATABASES: set[Path] = set()
+_GOOGLE_REQUEST = google_requests.Request()
+
+
+def _has_admin_credentials() -> bool:
+    return bool(
+        os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON")
+        or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS_JSON")
+        or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    )
 
 
 def _firebase_app() -> firebase_admin.App:
@@ -56,14 +67,22 @@ def verify_firebase_token(credentials_header: HTTPAuthorizationCredentials | Non
         raise HTTPException(status_code=401, detail="Sign in is required.", headers={"WWW-Authenticate": "Bearer"})
     if not FIREBASE_PROJECT_ID:
         raise HTTPException(status_code=503, detail="Set FIREBASE_PROJECT_ID and configure Firebase Admin credentials for the API.")
+    if _has_admin_credentials():
+        try:
+            firebase_app = _firebase_app()
+            return firebase_auth.verify_id_token(credentials_header.credentials, app=firebase_app, check_revoked=True)
+        except (DefaultCredentialsError, ValueError, json.JSONDecodeError) as error:
+            raise HTTPException(status_code=503, detail="Firebase Admin credentials are not configured for this API.") from error
+        except (firebase_auth.InvalidIdTokenError, firebase_auth.ExpiredIdTokenError, firebase_auth.RevokedIdTokenError) as error:
+            raise HTTPException(status_code=401, detail="Your session is invalid or expired. Sign in again.", headers={"WWW-Authenticate": "Bearer"}) from error
     try:
-        firebase_app = _firebase_app()
-    except (DefaultCredentialsError, ValueError, json.JSONDecodeError) as error:
-        raise HTTPException(status_code=503, detail="Firebase Admin credentials are not configured for this API.") from error
-    try:
-        return firebase_auth.verify_id_token(credentials_header.credentials, app=firebase_app, check_revoked=True)
-    except (firebase_auth.InvalidIdTokenError, firebase_auth.ExpiredIdTokenError, firebase_auth.RevokedIdTokenError) as error:
+        decoded = google_id_token.verify_firebase_token(credentials_header.credentials, _GOOGLE_REQUEST, audience=FIREBASE_PROJECT_ID)
+    except (TransportError, GoogleTimeoutError) as error:
+        raise HTTPException(status_code=503, detail="Unable to verify your session with Firebase right now.") from error
+    except (ValueError, GoogleAuthError) as error:
         raise HTTPException(status_code=401, detail="Your session is invalid or expired. Sign in again.", headers={"WWW-Authenticate": "Bearer"}) from error
+    decoded.setdefault("uid", decoded.get("sub", ""))
+    return decoded
 
 
 def require_admin(token: dict[str, Any] = Depends(verify_firebase_token)) -> dict[str, Any]:
